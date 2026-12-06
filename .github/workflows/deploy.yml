@@ -5,14 +5,27 @@ on:
     branches:
       - main
   workflow_dispatch:
+  # GitHub suppresses push-triggered workflows for commits made by GITHUB_TOKEN.
+  workflow_run:
+    workflows: ["PolyPulse Updater", "Manual Backfill (30 Days)"]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
   pages: write
   id-token: write
 
+concurrency:
+  group: polypulse-pages
+  cancel-in-progress: false
+
 jobs:
   deploy:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -20,6 +33,9 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
