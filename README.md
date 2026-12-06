@@ -32,8 +32,8 @@ The backend default listing threshold is controlled by `POLYPULSE_MIN_TRADE_USD`
 ## Tech Stack
 
 - Frontend: HTML5 + Tailwind CSS via CDN.
-- Backend: Python 3.9 with `requests`.
-- Data Source: Polymarket Data API `/trades`.
+- Backend: Python 3.12 with `requests`.
+- Data Source: Polymarket Data API `/v2/trades`.
 - Automation: GitHub Actions cron.
 - Data Store: Static JSON file at `data/whales.json`.
 
@@ -50,11 +50,13 @@ Then open `index.html` in your browser.
 
 ## Backfill
 
-To rebuild the archive from the last year:
+To merge up to 30 days of available trades into the existing archive:
 
 ```bash
 python backend/backfill.py
 ```
+
+The global trade API covers the current and previous calendar months. The configured archive size still applies. A failed request does not replace the stored feed.
 
 ## Configuration
 

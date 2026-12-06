@@ -11,7 +11,7 @@ MIN_TRADE_USD = int(os.getenv("POLYPULSE_MIN_TRADE_USD", "100"))
 LOOKBACK_HOURS = int(os.getenv("POLYPULSE_LOOKBACK_HOURS", "24"))
 ARCHIVE_DAYS = int(os.getenv("POLYPULSE_ARCHIVE_DAYS", "365"))
 MAX_TRADES = int(os.getenv("POLYPULSE_MAX_TRADES", "10000"))
-DATA_API_URL = "https://data-api.polymarket.com/trades"
+DATA_API_URL = "https://data-api.polymarket.com/v2/trades"
 
 BASE_DIR = os.path.dirname(__file__)
 ROOT_DIR = os.path.abspath(os.path.join(BASE_DIR, ".."))
@@ -26,19 +26,14 @@ def load_existing_trades():
     if not os.path.exists(DATA_PATH):
         return []
 
-    try:
-        with open(DATA_PATH, "r") as f:
-            payload = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return []
+    with open(DATA_PATH, "r") as f:
+        payload = json.load(f)
 
     if isinstance(payload, list):
         return payload
-
     if isinstance(payload, dict) and isinstance(payload.get("trades"), list):
         return payload["trades"]
-
-    return []
+    raise ValueError("Existing trade archive has an unexpected format")
 
 
 def get_trade_amount_usd(trade):
@@ -52,8 +47,8 @@ def get_trade_amount_usd(trade):
 
 def get_trade_id(trade):
     parts = [
-        trade.get("transactionHash"),
-        trade.get("asset"),
+        trade.get("transaction_hash"),
+        trade.get("token_id"),
         str(trade.get("timestamp", "")),
         trade.get("side"),
     ]
@@ -64,40 +59,64 @@ def normalize_trade(trade):
     return {
         "id": get_trade_id(trade),
         "timestamp": int(trade.get("timestamp") or 0),
-        "user": {"id": trade.get("proxyWallet") or "0x00"},
+        "user": {"id": trade.get("proxy_wallet") or "0x00"},
         "market": {"question": trade.get("title") or "Unknown Market"},
-        "outcomeIndex": trade.get("outcomeIndex"),
+        "outcomeIndex": trade.get("outcome_index"),
         "outcome": trade.get("outcome"),
         "amountUSD": f"{get_trade_amount_usd(trade):.2f}",
         "size": trade.get("size"),
         "price": trade.get("price"),
         "type": trade.get("side"),
         "slug": trade.get("slug"),
-        "eventSlug": trade.get("eventSlug"),
-        "transactionHash": trade.get("transactionHash"),
+        "eventSlug": trade.get("event_slug"),
+        "transactionHash": trade.get("transaction_hash"),
     }
 
 
-def fetch_new_trades():
-    start_time = int((utc_now() - timedelta(hours=LOOKBACK_HOURS)).timestamp())
-    params = {
-        "limit": 1000,
-        "offset": 0,
-        "takerOnly": "true",
-        "filterType": "CASH",
-        "filterAmount": MIN_TRADE_USD,
-        "after": start_time,
+def fetch_trades(start_time):
+    """Fetch newest qualifying trades up to the archive cap."""
+    filters = {
+        "limit": min(MAX_TRADES, 1000),
+        "taker_only": "true",
+        "filter_type": "CASH",
+        "filter_amount": MIN_TRADE_USD,
     }
+    trades = {}
+    cursor = None
+    seen_cursors = set()
+    while len(trades) < MAX_TRADES:
+        params = {**filters, **({"cursor": cursor} if cursor else {})}
+        response = requests.get(DATA_API_URL, params=params, timeout=30)
+        response.raise_for_status()
+        payload = response.json()
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("data"), list)
+            or not isinstance(payload.get("pagination"), dict)
+            or "next_cursor" not in payload["pagination"]
+        ):
+            raise ValueError("Unexpected Polymarket Data API v2 response")
 
-    response = requests.get(DATA_API_URL, params=params, timeout=20)
-    response.raise_for_status()
+        # The global endpoint ignores time filters and is ordered newest first.
+        # Stop as soon as the requested window (or the archive cap) is reached.
+        for row in payload["data"]:
+            timestamp = int(row["timestamp"])
+            if timestamp < start_time:
+                return list(trades.values())
+            if get_trade_amount_usd(row) < MIN_TRADE_USD:
+                continue
+            trade = normalize_trade(row)
+            trades.setdefault(trade["id"], trade)
+            if len(trades) >= MAX_TRADES:
+                return list(trades.values())
 
-    payload = response.json()
-    if not isinstance(payload, list):
-        raise RuntimeError(f"Unexpected Data API payload: {payload}")
-
-    trades = [normalize_trade(trade) for trade in payload]
-    return [trade for trade in trades if trade["timestamp"] >= start_time and float(trade["amountUSD"]) >= MIN_TRADE_USD]
+        cursor = payload["pagination"]["next_cursor"]
+        if cursor is None:
+            return list(trades.values())
+        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            raise ValueError("Invalid or repeated Polymarket pagination cursor")
+        seen_cursors.add(cursor)
+    return list(trades.values())
 
 
 def prune_archive(trades):
@@ -115,24 +134,21 @@ def atomic_write_json(path, payload):
     os.replace(tmp_path, path)
 
 
-def write_database(trades, status, error=None, fetched_count=0):
+def write_database(trades, status, lookback_hours, fetched_count=0):
     checked_at = utc_now().isoformat().replace("+00:00", "Z")
     payload = {
         "meta": {
             "status": status,
             "last_checked_at": checked_at,
-            "lookback_hours": LOOKBACK_HOURS,
+            "lookback_hours": lookback_hours,
             "archive_days": ARCHIVE_DAYS,
             "min_trade_usd": MIN_TRADE_USD,
             "fetched_count": fetched_count,
             "stored_count": len(trades),
-            "source": "Polymarket Data API /trades",
+            "source": "Polymarket Data API /v2/trades",
         },
         "trades": trades,
     }
-
-    if error:
-        payload["meta"]["error"] = str(error)[:500]
 
     os.makedirs(os.path.dirname(DATA_PATH), exist_ok=True)
     atomic_write_json(DATA_PATH, payload)
@@ -140,15 +156,12 @@ def write_database(trades, status, error=None, fetched_count=0):
     print(f"Database wrote {len(trades)} trades. Status: {status}. Checked: {checked_at}")
 
 
-def update_database():
+def update_database(lookback_hours=LOOKBACK_HOURS):
     existing_trades = load_existing_trades()
-
-    try:
-        new_trades = fetch_new_trades()
-    except Exception as exc:
-        print(f"API error: {exc}")
-        write_database(prune_archive(existing_trades), status="error", error=exc, fetched_count=0)
-        return
+    start_time = int((utc_now() - timedelta(hours=lookback_hours)).timestamp())
+    # Complete the fetch before touching the archive. A failed request (even
+    # after successful pages) must fail the job and leave the archive untouched.
+    new_trades = fetch_trades(start_time)
 
     trade_map = {trade["id"]: trade for trade in existing_trades if trade.get("id")}
     for trade in new_trades:
@@ -156,7 +169,7 @@ def update_database():
 
     all_trades = prune_archive(list(trade_map.values()))
     status = "ok" if new_trades else "ok_no_new_trades"
-    write_database(all_trades, status=status, fetched_count=len(new_trades))
+    write_database(all_trades, status=status, lookback_hours=lookback_hours, fetched_count=len(new_trades))
 
 
 if __name__ == "__main__":
